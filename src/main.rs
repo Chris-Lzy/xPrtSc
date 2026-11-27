@@ -194,9 +194,14 @@ unsafe extern "system" fn host_wnd_proc(
     }
     let app = &*state_ptr;
 
-    let taskbar_msg = app.borrow().tray.taskbar_created_msg;
+    let taskbar_msg = app
+        .try_borrow()
+        .map(|s| s.tray.taskbar_created_msg)
+        .unwrap_or(0);
     if taskbar_msg != 0 && msg == taskbar_msg {
-        app.borrow_mut().tray.recreate_if_needed();
+        if let Ok(mut st) = app.try_borrow_mut() {
+            st.tray.recreate_if_needed();
+        }
         return 0;
     }
 
@@ -210,10 +215,11 @@ unsafe extern "system" fn host_wnd_proc(
         WM_TIMER => {
             if wparam == TIMER_WECHAT_ID {
                 let running = wechat_watch::is_wechat_running();
-                let mut st = app.borrow_mut();
-                if running != st.wechat_running {
-                    st.wechat_running = running;
-                    apply_hotkey(&mut st, running, true);
+                if let Ok(mut st) = app.try_borrow_mut() {
+                    if running != st.wechat_running {
+                        st.wechat_running = running;
+                        apply_hotkey(&mut st, running, true);
+                    }
                 }
             }
             0
@@ -223,7 +229,18 @@ unsafe extern "system" fn host_wnd_proc(
             if ev == WM_LBUTTONDBLCLK {
                 start_capture(app);
             } else if ev == WM_RBUTTONUP {
-                app.borrow().tray.show_context_menu();
+                let (menu_hwnd, startup_checked) = {
+                    let st = app.borrow();
+                    (st.hwnd, st.tray.is_startup_checked())
+                };
+                // Borrow is dropped BEFORE TrackPopupMenuEx pumps nested messages.
+                let cmd = TrayController::show_context_menu(menu_hwnd, startup_checked);
+                if cmd == CMD_CAPTURE {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                if cmd != 0 {
+                    handle_command(app, cmd);
+                }
             }
             0
         }
@@ -231,36 +248,52 @@ unsafe extern "system" fn host_wnd_proc(
             let ptr = lparam as *mut String;
             if !ptr.is_null() {
                 let text = Box::from_raw(ptr);
-                app.borrow().tray.notify(&text);
+                if let Ok(st) = app.try_borrow() {
+                    st.tray.notify(&text);
+                }
             }
             0
         }
         WM_COMMAND => {
             let cmd = wparam_lo(wparam);
-            match cmd {
-                CMD_CAPTURE => start_capture(app),
-                CMD_OPEN_FOLDER => open_save_folder(&app.borrow()),
-                CMD_SETTINGS => show_settings_dialog(app),
-                CMD_STARTUP => toggle_startup(app),
-                CMD_EXIT => {
-                    let overlay_hwnd = app.borrow().active_overlay;
-                    if overlay_hwnd != std::ptr::null_mut() && IsWindow(overlay_hwnd) != 0 {
-                        DestroyWindow(overlay_hwnd);
-                    }
-                    unregister_hotkey(&mut app.borrow_mut());
-                    DestroyWindow(hwnd);
-                    PostQuitMessage(0);
-                }
-                _ => {}
-            }
+            handle_command(app, cmd);
             0
         }
         WM_DESTROY => {
-            unregister_hotkey(&mut app.borrow_mut());
+            if let Ok(mut st) = app.try_borrow_mut() {
+                unregister_hotkey(&mut st);
+            }
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn handle_command(app: &Rc<RefCell<AppState>>, cmd: u16) {
+    match cmd {
+        CMD_CAPTURE => start_capture(app),
+        CMD_OPEN_FOLDER => open_save_folder(app),
+        CMD_SETTINGS => show_settings_dialog(app),
+        CMD_STARTUP => toggle_startup(app),
+        CMD_EXIT => {
+            let (host_hwnd, overlay_hwnd) = {
+                let st = app.borrow();
+                (st.hwnd, st.active_overlay)
+            };
+            if overlay_hwnd != std::ptr::null_mut() && unsafe { IsWindow(overlay_hwnd) != 0 } {
+                unsafe { DestroyWindow(overlay_hwnd) };
+            }
+            {
+                let mut st = app.borrow_mut();
+                unregister_hotkey(&mut st);
+            }
+            unsafe {
+                DestroyWindow(host_hwnd);
+                PostQuitMessage(0);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -435,13 +468,16 @@ fn toggle_startup(app: &Rc<RefCell<AppState>>) {
     st.tray.set_startup_checked(target);
 }
 
-fn open_save_folder(st: &AppState) {
-    let folder = resolve_directory(
-        Some(&st.settings.quick_save_directory),
-        &default_pictures_dir(),
-    );
+fn open_save_folder(app: &Rc<RefCell<AppState>>) {
+    let quick_save_dir = {
+        let st = app.borrow();
+        st.settings.quick_save_directory.clone()
+    };
+    let folder = resolve_directory(Some(&quick_save_dir), &default_pictures_dir());
     if let Err(err) = std::fs::create_dir_all(&folder) {
-        st.tray.notify(&format!("无法创建保存目录：{err}"));
+        if let Ok(st) = app.try_borrow() {
+            st.tray.notify(&format!("无法创建保存目录：{err}"));
+        }
         return;
     }
     let op = to_wide_null("open");
@@ -457,6 +493,8 @@ fn open_save_folder(st: &AppState) {
         )
     };
     if (res as isize) <= 32 {
-        st.tray.notify("无法打开截图文件夹");
+        if let Ok(st) = app.try_borrow() {
+            st.tray.notify("无法打开截图文件夹");
+        }
     }
 }

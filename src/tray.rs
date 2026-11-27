@@ -10,9 +10,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, LoadIconW,
-    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, IDI_APPLICATION,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP,
+    PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON,
+    IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 10;
@@ -81,6 +81,10 @@ impl TrayController {
         self.startup_checked = checked;
     }
 
+    pub fn is_startup_checked(&self) -> bool {
+        self.startup_checked
+    }
+
     pub fn notify(&self, message: &str) {
         let trimmed = message.trim();
         if trimmed.is_empty() || !self.added {
@@ -96,17 +100,20 @@ impl TrayController {
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
 
-    pub fn show_context_menu(&self) {
+    /// Displays the tray context menu and returns the selected command ID (or 0 if dismissed).
+    /// Must NOT be called while holding a `RefCell` borrow on app state, because `TrackPopupMenuEx`
+    /// pumps a nested Win32 message loop (`WM_TIMER`, etc.).
+    pub fn show_context_menu(hwnd: HWND, startup_checked: bool) -> u16 {
         let hmenu = unsafe { CreatePopupMenu() };
         if hmenu == std::ptr::null_mut() {
-            return;
+            return 0;
         }
 
         append_str(hmenu, MF_STRING, CMD_CAPTURE, "开始截图");
         append_str(hmenu, MF_STRING, CMD_OPEN_FOLDER, "打开截图文件夹");
         append_str(hmenu, MF_STRING, CMD_SETTINGS, "设置");
         let startup_flags = MF_STRING
-            | if self.startup_checked {
+            | if startup_checked {
                 MF_CHECKED
             } else {
                 MF_UNCHECKED
@@ -117,18 +124,26 @@ impl TrayController {
         append_str(hmenu, MF_STRING, CMD_EXIT, "退出");
 
         let mut pt = POINT { x: 0, y: 0 };
-        unsafe {
+        let cmd = unsafe {
             GetCursorPos(&mut pt);
-            SetForegroundWindow(self.hwnd);
-            TrackPopupMenuEx(
+            SetForegroundWindow(hwnd);
+            let selected = TrackPopupMenuEx(
                 hmenu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
-                self.hwnd,
+                hwnd,
                 std::ptr::null(),
             );
+            // Required per MSDN KB135788 so the task switcher / tray menu dismisses cleanly.
+            PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(hmenu);
+            selected
+        };
+        if cmd > 0 {
+            cmd as u16
+        } else {
+            0
         }
     }
 
@@ -164,5 +179,102 @@ fn copy_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
     dst.fill(0);
     for (idx, code) in text.encode_utf16().take(N.saturating_sub(1)).enumerate() {
         dst[idx] = code;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, EndMenu, GetWindowLongPtrW, KillTimer,
+        RegisterClassExW, SetTimer, SetWindowLongPtrW, GWLP_USERDATA, WNDCLASSEXW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    #[test]
+    #[ignore = "opens a transient Win32 popup menu on the live desktop; run with --ignored"]
+    fn popup_menu_allows_timer_reentrancy_without_refcell_panic() {
+        struct TestState {
+            ticks: u32,
+        }
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TestState>;
+                if !ptr.is_null() {
+                    let cell = &*ptr;
+                    let mut st = cell.borrow_mut();
+                    st.ticks += 1;
+                    if st.ticks >= 5 {
+                        EndMenu();
+                    }
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let cls = to_wide_null("xPrtSc.MenuReentrancyTest");
+        let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        unsafe { RegisterClassExW(&wc) };
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls.as_ptr(),
+                cls.as_ptr(),
+                WS_POPUP,
+                -20000,
+                -20000,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(hwnd, std::ptr::null_mut());
+
+        let state = Rc::new(RefCell::new(TestState { ticks: 0 }));
+        let raw = Rc::into_raw(Rc::clone(&state));
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+            SetTimer(hwnd, 1, 40, None);
+        }
+
+        // Borrow is NOT held across `show_context_menu` -> WM_TIMER must fire >=5 times without panic.
+        let cmd = TrayController::show_context_menu(hwnd, true);
+        assert_eq!(cmd, 0);
+        assert!(state.borrow().ticks >= 5);
+
+        unsafe {
+            KillTimer(hwnd, 1);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Rc::from_raw(raw));
+            DestroyWindow(hwnd);
+        }
     }
 }

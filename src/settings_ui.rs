@@ -23,13 +23,12 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    GWLP_USERDATA, HICON, IDC_ARROW, IDCANCEL, IDOK, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL,
-    WM_SETFONT, WM_USER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, IDC_ARROW,
+    IDCANCEL, IDOK, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_SETFONT, WM_USER, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 const TBM_GETPOS: u32 = WM_USER;
 use crate::ocr::{normalize_base_url, OcrClient, NOT_DEPLOYED_MESSAGE};
@@ -56,6 +55,7 @@ struct SettingsState {
     wechat_running: bool,
     saved: bool,
     alive: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     hwnd_folder: HWND,
     hwnd_slider: HWND,
     hwnd_quality_val: HWND,
@@ -110,11 +110,13 @@ pub fn show_settings(
     unsafe { RegisterClassExW(&wc) };
 
     let mut result_slot: Option<AppSettings> = None;
+    let closed = Arc::new(AtomicBool::new(false));
     let state = Box::new(SettingsState {
         draft: settings.clone(),
         wechat_running,
         saved: false,
         alive: Arc::new(AtomicBool::new(true)),
+        closed: Arc::clone(&closed),
         hwnd_folder: std::ptr::null_mut(),
         hwnd_slider: std::ptr::null_mut(),
         hwnd_quality_val: std::ptr::null_mut(),
@@ -169,7 +171,9 @@ pub fn show_settings(
     }
 
     let mut msg: MSG = unsafe { zeroed() };
-    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+    while !closed.load(Ordering::Acquire)
+        && unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0
+    {
         if unsafe { IsDialogMessageW(hwnd, &msg) } != 0 {
             continue;
         }
@@ -285,9 +289,9 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         WM_DESTROY => {
+            state.closed.store(true, Ordering::Release);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(state_ptr));
-            PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

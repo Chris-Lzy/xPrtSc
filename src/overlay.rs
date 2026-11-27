@@ -38,8 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_SHOW, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use crate::annotation::{
     font_size_for_thickness, mosaic_block_size, thickness_name, AnnotationHistory, AnnotationItem,
@@ -369,6 +369,13 @@ unsafe extern "system" fn overlay_wnd_proc(
             0
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            if loword(lparam) == 1 {
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_LBUTTONDOWN => {
             let x = loword(lparam) as f64;
             let y = hiword(lparam) as f64;
@@ -524,6 +531,7 @@ unsafe fn on_key_down(state: &mut OverlayState, vk: u32) {
 
 unsafe fn on_double_click(state: &mut OverlayState, x: f64, y: f64) {
     if hit_toolbar_or_popup(state, x as f32, y as f32) {
+        on_left_down(state, x, y);
         return;
     }
     if state.tool == AnnotationTool::Select {

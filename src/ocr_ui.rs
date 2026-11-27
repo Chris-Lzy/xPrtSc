@@ -5,6 +5,8 @@ use crate::win_util::{
     create_ui_font, dpi_scale, scale_px, show_warning_box, to_wide_null, window_dpi, wparam_lo,
 };
 use std::mem::{size_of, zeroed};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, GetStockObject, HBRUSH, HFONT, WHITE_BRUSH,
@@ -12,14 +14,13 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HICON, IDC_ARROW, IDCANCEL, IDOK, MSG, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WM_SIZE,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, LoadCursorW, MoveWindow, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HICON,
+    IDC_ARROW, IDCANCEL, IDOK, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 use crate::ocr::OcrResult;
 
@@ -30,6 +31,7 @@ const ID_CLOSE: i32 = 204;
 
 struct OcrWindowState {
     clipboard_hwnd: HWND,
+    closed: Arc<AtomicBool>,
     text: String,
     headline: String,
     body: String,
@@ -104,8 +106,10 @@ pub fn show_ocr_result(
     };
     unsafe { RegisterClassExW(&wc) };
 
+    let closed = Arc::new(AtomicBool::new(false));
     let state = Box::new(OcrWindowState {
         clipboard_hwnd,
+        closed: Arc::clone(&closed),
         text,
         headline,
         body,
@@ -162,7 +166,9 @@ pub fn show_ocr_result(
     }
 
     let mut msg: MSG = unsafe { zeroed() };
-    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+    while !closed.load(Ordering::Acquire)
+        && unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0
+    {
         if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
             && msg.wParam == 0x1B
         {
@@ -249,9 +255,9 @@ unsafe extern "system" fn ocr_wnd_proc(
             0
         }
         WM_DESTROY => {
+            state.closed.store(true, Ordering::Release);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(state_ptr));
-            PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
